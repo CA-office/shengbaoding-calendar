@@ -1353,7 +1353,121 @@ function showFeature(name){
   if(stats&&isAdminAccount()){(async()=>{await loadQuotesForStats();await syncAllQuotesToInstallStats();await loadInstallStats()})()}
   if(purchase&&isAdminAccount()){poRenderProjects();poRenderGroups();}
 }
-function addQuoteItem(item={}){const tr=document.createElement("tr");const totalCm=item.total_cm??item.qty??0;tr.innerHTML=`<td class="qidx"></td><td><input class="qname" list="qNameOptionsList" placeholder="選擇或直接輸入" value="${esc(fmtQName(item.name||item.description||""))}"></td><td><input class="qsize" value="${esc(item.process_size||"")}"></td><td><input class="qcm" type="number" min="0" step="0.01" value="${Number(totalCm||0)}"></td><td><input class="qunit" list="quoteUnitOptions" placeholder="單位" autocomplete="off" value="${esc(item.unit||"")}" style="width:82px;min-width:65px"></td><td><input class="qprice" type="number" min="0" step="0.01" value="${Number(item.price||0)}"></td><td class="qamount">0</td><td><button type="button" class="qremove">刪</button></td>`;$("qItemsBody").appendChild(tr);tr.querySelectorAll("input,select").forEach(i=>i.addEventListener("input",calcQuote));const qi=tr.querySelector(".qname");qi?.addEventListener("blur",()=>{qi.value=fmtQName(qi.value);calcQuote()});tr.querySelector(".qremove").addEventListener("click",()=>{tr.remove();renumberQuoteItems();calcQuote()});renumberQuoteItems();calcQuote()}
+// 勝寶鼎報價單加工尺寸：第一個除號之前的同層算式視為完整分子。
+// 不使用 eval；十進位數以分數精確運算，只在最後四捨五入。
+function quoteProcessingCm(raw){
+  const source=String(raw).normalize("NFKC").replace(/×/g,"*").replace(/÷/g,"/").replace(/−/g,"-").trim();
+  if(!source||source.length>200)throw new Error("請輸入 200 字元以內的數字或算式");
+  const gcd=(a,b)=>{if(a<0n)a=-a;if(b<0n)b=-b;while(b){const r=a%b;a=b;b=r}return a||1n};
+  const frac=(n,d=1n)=>{if(d===0n)throw new Error("除數不可為 0");if(d<0n){n=-n;d=-d}const g=gcd(n,d);return {n:n/g,d:d/g}};
+  const operate=(a,op,b)=>{
+    if(op==="+")return frac(a.n*b.d+b.n*a.d,a.d*b.d);
+    if(op==="-")return frac(a.n*b.d-b.n*a.d,a.d*b.d);
+    if(op==="*")return frac(a.n*b.n,a.d*b.d);
+    return frac(a.n*b.d,a.d*b.n);
+  };
+  const tokens=[];
+  for(let i=0;i<source.length;){
+    if(/\s/.test(source[i])){i++;continue}
+    const number=source.slice(i).match(/^(?:\d+(?:\.\d+)?|\.\d+)/);
+    if(number){
+      const v=number[0],parts=v.split("."),dec=parts[1]||"",digits=(parts[0]||"0")+dec;
+      if(digits.length>24)throw new Error("數值位數過多");
+      tokens.push(frac(BigInt(digits),10n**BigInt(dec.length)));i+=v.length;continue;
+    }
+    const ch=source[i++];
+    if(!"+-*/()".includes(ch))throw new Error("只接受數字、+、-、*、/ 與括號");
+    tokens.push(ch);
+  }
+  const syntax=()=>{throw new Error("算式不完整或括號不正確")};
+  // 此函式只做已確定分組後的標準四則運算。
+  function standard(parts){
+    let p=0;
+    function atom(){
+      const t=parts[p++];
+      if(t==="+")return atom();
+      if(t==="-"){const a=atom();return frac(-a.n,a.d)}
+      if(t&&typeof t==="object")return t;
+      return syntax();
+    }
+    function product(){let a=atom();while(parts[p]==="*"||parts[p]==="/"){const op=parts[p++];a=operate(a,op,atom())}return a}
+    let a=product();
+    while(parts[p]==="+"||parts[p]==="-"){const op=parts[p++];a=operate(a,op,product())}
+    if(p!==parts.length)return syntax();
+    return a;
+  }
+  let pos=0;
+  function group(nested=false){
+    const parts=[];
+    while(pos<tokens.length&&tokens[pos]!==")"){
+      const token=tokens[pos++];
+      parts.push(token==="("?group(true):token);
+    }
+    if(nested){if(tokens[pos]!==")")return syntax();pos++}
+    else if(pos!==tokens.length)return syntax();
+    const slash=parts.indexOf("/");
+    // 多組除法需明寫括號，避免不明確的加工尺寸被當成正確結果儲存。
+    if(slash>=0&&parts.lastIndexOf("/")!==slash)throw new Error("同一層有多個除號，請用括號分開每組算式");
+    if(slash>=0)return standard([standard(parts.slice(0,slash)),...parts.slice(slash)]);
+    return standard(parts);
+  }
+  const result=group();
+  if(result.n<0n)throw new Error("總公分數不可為負數");
+  const rounded=(2n*result.n+result.d)/(2n*result.d);
+  if(rounded>BigInt(Number.MAX_SAFE_INTEGER))throw new Error("總公分數過大");
+  return Number(rounded);
+}
+const quoteSizeStates=new WeakMap();
+function bindQuoteProcessingSize(tr){
+  const size=tr.querySelector(".qsize"),cm=tr.querySelector(".qcm");
+  const error=document.createElement("div");
+  error.hidden=true;error.setAttribute("role","alert");
+  error.style.cssText="color:#b42318;font-size:12px;line-height:1.35;text-align:left;white-space:normal;max-width:240px;margin-top:4px";
+  size.insertAdjacentElement("afterend",error);
+  size.title="加工尺寸可輸入數字或算式；按 Enter 或離開欄位後自動計算";
+  const state={accepted:size.value.trim(),cm,error};
+  quoteSizeStates.set(size,state);
+  size.addEventListener("keydown",e=>{
+    if(e.key!=="Enter"||e.isComposing)return;
+    e.preventDefault();e.stopPropagation();
+    if(commitQuoteProcessingSize(size)){calcQuote();size.blur()}
+    else size.reportValidity();
+  });
+  size.addEventListener("blur",()=>{if(commitQuoteProcessingSize(size))calcQuote()});
+}
+function commitQuoteProcessingSize(size){
+  const state=quoteSizeStates.get(size);
+  if(!state)return true;
+  const value=size.value.trim();
+  const clearError=()=>{size.setCustomValidity("");size.removeAttribute("aria-invalid");state.error.textContent="";state.error.hidden=true};
+  // 載入已儲存的報價單時，不重算歷史數量；空白尺寸也維持手動輸入功能。
+  if(value===state.accepted||!value){
+    state.accepted=value;clearError();return true;
+  }
+  try{
+    const cm=quoteProcessingCm(value);
+    state.cm.value=String(cm);
+    state.accepted=value;
+    clearError();return true;
+  }catch(e){
+    const message="加工尺寸錯誤："+e.message;
+    size.setCustomValidity(message);size.setAttribute("aria-invalid","true");
+    state.error.textContent=message;state.error.hidden=false;
+    return false;
+  }
+}
+function validateQuoteProcessingSizes(){
+  let firstInvalid=null;
+  for(const size of $("qItemsBody").querySelectorAll(".qsize")){
+    if(!commitQuoteProcessingSize(size)&&!firstInvalid)firstInvalid=size;
+  }
+  calcQuote();
+  if(firstInvalid){
+    firstInvalid.focus();firstInvalid.reportValidity();return false;
+  }
+  return true;
+}
+function addQuoteItem(item={}){const tr=document.createElement("tr");const totalCm=item.total_cm??item.qty??0;tr.innerHTML=`<td class="qidx"></td><td><input class="qname" list="qNameOptionsList" placeholder="選擇或直接輸入" value="${esc(fmtQName(item.name||item.description||""))}"></td><td><input class="qsize" value="${esc(item.process_size||"")}"></td><td><input class="qcm" type="number" min="0" step="0.01" value="${Number(totalCm||0)}"></td><td><input class="qunit" list="quoteUnitOptions" placeholder="單位" autocomplete="off" value="${esc(item.unit||"")}" style="width:82px;min-width:65px"></td><td><input class="qprice" type="number" min="0" step="0.01" value="${Number(item.price||0)}"></td><td class="qamount">0</td><td><button type="button" class="qremove">刪</button></td>`;$("qItemsBody").appendChild(tr);tr.querySelectorAll("input,select").forEach(i=>{if(!i.classList.contains("qsize"))i.addEventListener("input",calcQuote)});bindQuoteProcessingSize(tr);const qi=tr.querySelector(".qname");qi?.addEventListener("blur",()=>{qi.value=fmtQName(qi.value);calcQuote()});tr.querySelector(".qremove").addEventListener("click",()=>{tr.remove();renumberQuoteItems();calcQuote()});renumberQuoteItems();calcQuote()}
 function renumberQuoteItems(){[...$("qItemsBody").children].forEach((tr,i)=>tr.querySelector(".qidx").textContent=i+1)}
 function getQuoteItems(){return [...$("qItemsBody").children].map(tr=>({name:fmtQName(tr.querySelector(".qname").value),process_size:tr.querySelector(".qsize").value.trim(),total_cm:Number(tr.querySelector(".qcm").value||0),unit:tr.querySelector(".qunit").value.trim(),price:Number(tr.querySelector(".qprice").value||0)})).filter(x=>x.name||x.process_size||x.total_cm||x.price)}
 function quoteQuickNoteCountertop(items){
@@ -1400,6 +1514,7 @@ function openQuoteQuickNoteFromHeader(){
   setTimeout(()=>{setQuoteQuickNoteOpen(true);$("quoteQuickNoteCard")?.scrollIntoView({behavior:"smooth",block:"start"})},80);
 }
 async function copyQuoteQuickNote(){
+  if(!validateQuoteProcessingSizes())return;
   refreshQuoteQuickNote();
   const text=$("qQuickNoteText")?.value||buildQuoteQuickNote();
   let copied=false;
@@ -1431,8 +1546,8 @@ async function copyQuoteQuickNote(){
 function calcQuote(){let sub=0;[...$("qItemsBody").children].forEach(tr=>{const a=Number(tr.querySelector(".qcm").value||0)*Number(tr.querySelector(".qprice").value||0);tr.querySelector(".qamount").textContent=qMoney(a);sub+=a});const rate=5,tax=Math.round(sub*rate/100),total=sub+tax;$("qSubtotal").textContent=qMoney(sub);$("qTax").textContent=qMoney(tax);$("qTotal").textContent=qMoney(total);const result={sub,tax,total,rate};renderQuotePreview(result);refreshQuoteQuickNote();return result}
 function currentQuoteDraft(calcResult=null){const c=calcResult||calcQuote();const meta=qMeta();return {quote_no:$("qNo").value.trim(),quote_date:qDateStorage($("qDate").value),customer_name:$("qCustomer").value.trim(),contact_name:meta.case_name||null,phone:meta.contact_phone||null,address:$("qAddress").value.trim(),items:getQuoteItems(),subtotal:c.sub,tax_rate:5,tax_amount:c.tax,total_amount:c.total,note:JSON.stringify(meta)}}
 function renderQuotePreview(calcResult=null){if(!$("quotePreviewBody"))return;let c=calcResult;if(!c){let sub=0;[...$("qItemsBody").children].forEach(tr=>sub+=Number(tr.querySelector(".qcm").value||0)*Number(tr.querySelector(".qprice").value||0));c={sub,rate:5,tax:Math.round(sub*.05),total:sub+Math.round(sub*.05)}}const x=currentQuoteDraft(c),m=qMetaFromNote(x.note);$("qpCaseName").textContent=m.case_name||"";$("qpNo").textContent=x.quote_no||"";$("qpCustomer").textContent=x.customer_name||"";$("qpDate").textContent=qDateDisplay(x.quote_date);$("qpContactPhone").textContent=m.contact_phone||x.phone||"";$("qpInstallDate").textContent=qDateDisplay(m.install_date);$("qpAddress").textContent=x.address||"";$("qpInstallPeriod").textContent=m.install_period||"";if($("qpOrderNo"))$("qpOrderNo").textContent=m.order_no||"";if($("qpOrderNoWrap"))$("qpOrderNoWrap").classList.toggle("hidden",!String(m.order_no||"").trim());$("qpColorNo").textContent=m.color_no||"";$("qpProductName").textContent=m.product_name||"";$("qpFrontEdge").textContent=m.front_edge||"";$("qpBackWall").textContent=m.back_wall||"";$("qpSubtotal").textContent=qMoney(x.subtotal);$("qpTax").textContent=qMoney(x.tax_amount);$("qpTotal").textContent=qMoney(x.total_amount);const items=x.items.length?x.items:[{name:"",process_size:"",total_cm:"",unit:"",price:""}];let rows=items.map((it,i)=>`<tr><td>${i+1}</td><td>${esc(fmtQName(it.name||it.description||""))}</td><td>${esc(it.process_size||"")}</td><td>${it.total_cm===""?"":qMoney(it.total_cm??it.qty??0)}</td><td>${esc(it.unit||"")}</td><td>${it.price===""?"":qMoney(it.price)}</td><td>${(it.total_cm??it.qty)===""||it.price===""?"":qMoney(Number(it.total_cm??it.qty??0)*Number(it.price||0))}</td></tr>`).join("");for(let i=items.length;i<8;i++)rows+=`<tr><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>`;$("quotePreviewBody").innerHTML=rows}
-function previewQuotePdf(){printQuote(currentQuoteDraft())}
-function previewQuoteExcel(){excelQuote(currentQuoteDraft())}
+function previewQuotePdf(){if(validateQuoteProcessingSizes())printQuote(currentQuoteDraft())}
+function previewQuoteExcel(){if(validateQuoteProcessingSizes())excelQuote(currentQuoteDraft())}
 function resetQuoteForm(){editingQuoteId=null;$("quoteFormTitle").textContent="新增報價單";$("qCaseName").value="";$("qNo").value=makeQuoteNo();$("qCustomer").value="";$("qDate").value=qDateDisplay(qToday());$("qInstallDate").value="";$("qContactPhone").value="";$("qInstallPeriod").value="";if($("qOrderNo"))$("qOrderNo").value="";$("qAddress").value="";$("qFileAddress").value="";$("qColorNo").value="";$("qProductName").value="";$("qFrontEdge").value="";$("qBackWall").value="";$("qItemsBody").innerHTML="";addQuoteItem();$("qCancelEditBtn").classList.add("hidden");calcQuote()}
 function nextQuoteNo(no){const v=String(no||"").trim();const m=v.match(/^(.*?)(\d+)$/);if(m){const n=String(Number(m[2])+1).padStart(m[2].length,"0");return m[1]+n}return makeQuoteNo()}
 async function saveQuote(){
@@ -1441,6 +1556,7 @@ async function saveQuote(){
  const status=$("qSaveStatus");
  const show=(message,isError=false)=>{if(status){status.textContent=message;status.style.color=isError?"#c62828":"#17603b";status.classList.remove("hidden")}else if(isError)alert(message)};
  if(!["admin","editor"].includes(profile?.role)){show("目前帳號沒有儲存報價單的權限",true);return}
+ if(!validateQuoteProcessingSizes()){show("加工尺寸算式有誤，請修正後再儲存；原總公分數未被覆蓋",true);return}
  if(!sb){show("雲端尚未連線，請重新登入後再試",true);return}
  const originalText=btn?.textContent||"儲存報價單";
  try{
@@ -3507,7 +3623,7 @@ initInstallerPicker();updateMasterBillingRange();renderStatsEditingPreviewRow();
 <script id="pending-cases-module">
 (()=>{const e=id=>document.getElementById(id),north=()=>crossCaseRole==="taipei",editAllowed=()=>north()||crossCaseRole==="taichung";let rows=[],editing=null,busy=false;const fields={Edge:'top_edge',Back:'top_back',Visible:'top_visible',Width:'top_width',SinkCenter:'sink_center',StoveCenter:'stove_center',NorthNote:'north_note',Length:'top_length',Name:'case_name',Order:'order_no',Color:'color_no',TopDesc:'top_description',Sink:'sink_model',SinkMemo:'sink_memo',StoveMemo:'stove_memo',Qty:'sink_qty',Stove:'stove_model',Install:'install_date',Status:'sink_status',StoveStatus:'stove_status',Work:'work_status',Truck:'truck_date',TruckNo:'truck_no',Note:'note'};const fmt=v=>v?v.slice(5).replace('-','/'):'';
 function render(){e('crossOpsHead').classList.toggle('hidden',!editAllowed());e('crossOpsCol').classList.toggle('hidden',!editAllowed());e('pendingRows').replaceChildren();for(const x of rows){const tr=document.createElement('tr');const signedTd=document.createElement('td');const cb=document.createElement('input');cb.type='checkbox';cb.checked=x.signed_back===true;cb.disabled=!north();cb.setAttribute('aria-label','回簽：'+x.case_name);cb.onchange=async()=>{if(busy||!north()){cb.checked=x.signed_back===true;return}busy=true;cb.disabled=true;try{const r=await sb.rpc('sbd_cross_case_signed',{p_id:x.id,p_signed:cb.checked});if(r.error)throw r.error;x.signed_back=cb.checked}catch(err){cb.checked=x.signed_back===true;alert('回簽儲存失敗：'+err.message)}finally{busy=false;cb.disabled=!north()}await load()};signedTd.append(cb);tr.append(signedTd);const quoteTd=document.createElement('td');const qc=document.createElement('input');qc.type='checkbox';qc.checked=x.quoted===true;qc.disabled=!north();qc.setAttribute('aria-label','報價：'+x.case_name);qc.onchange=async()=>{if(busy||!north()){qc.checked=x.quoted===true;return}busy=true;qc.disabled=true;try{const r=await sb.rpc('sbd_cross_case_quoted',{p_id:x.id,p_quoted:qc.checked});if(r.error)throw r.error;x.quoted=qc.checked}catch(err){qc.checked=x.quoted===true;alert('報價儲存失敗：'+err.message)}finally{busy=false;qc.disabled=!north()}await load()};quoteTd.append(qc);tr.append(quoteTd);for(const [i,v] of [x.case_name,fmt(x.install_date),x.sink_status,fmt(x.truck_date)].entries()){const td=document.createElement('td');if(i===0&&editAllowed()){const b=document.createElement('button');b.textContent=v;b.onclick=()=>open(x);td.append(b)}else td.textContent=v||'';if(i===2)td.style.color=({'未到貨':'#c62828','部分到貨':'#b45309','已到貨':'#16803c'})[v]||'#66788a';tr.append(td)}if(editAllowed()){const td=document.createElement('td');td.className='crossOps';const edit=document.createElement('button');edit.type='button';edit.textContent='修改';edit.onclick=()=>{if(!busy){open(x);e('crossTitle').textContent='修改案件'}};const del=document.createElement('button');del.type='button';del.textContent='刪除';del.className='crossRowDelete';del.onclick=async()=>{if(busy||!north()||!confirm('確定刪除案件：'+x.case_name+'？'))return;busy=true;try{const r=await sb.rpc('sbd_cross_case_save',{p_id:x.id,p_data:{},p_delete:true});if(r.error)throw r.error;if(editing?.id===x.id){editing=null;e('crossForm').classList.add('hidden')}}catch(err){alert('刪除失敗：'+err.message)}finally{busy=false}await load()};td.append(edit);if(north())td.append(del);tr.append(td)}e('pendingRows').append(tr);if(north()){const detail=document.createElement('tr');detail.className='cross-inline-detail';const cell=document.createElement('td');cell.colSpan=7;const card=document.createElement('div');card.className='cross-detail-card';const has=k=>x[k]!=null&&String(x[k]).trim()!=='';const val=k=>has(k)?String(x[k]):'';const head=document.createElement('div');head.className='cross-detail-head';const name=document.createElement('span');name.textContent=x.case_name||'';const order=document.createElement('span');order.textContent=val('order_no');head.append(order,name);if(has('install_date')){const install=document.createElement('span');install.textContent='安裝日：'+fmt(x.install_date);install.style.color='#000000';head.append(install)}card.append(head);function section(lines){const part=document.createElement('div');part.className='cross-detail-section';for(const fields of lines){const line=document.createElement('div');line.className='cross-detail-line';for(const [label,key] of fields){if(!has(key))continue;const item=document.createElement('span');item.textContent=(label?label+'：':'')+val(key);line.append(item)}if(line.childElementCount)part.append(line)}if(part.childElementCount)card.append(part)}section([[['色號','color_no'],['','top_description']],[['長度','top_length'],['深度','top_width']],[['前緣(厚)','top_edge'],['背牆','top_back'],['見光處','top_visible']]]);section([[['水中心','sink_center']],[['水槽','sink_model'],['數量','sink_qty'],['','sink_memo']],[['爐中心','stove_center']],[['瓦斯爐','stove_model'],['','stove_memo']]]);if(has('north_note')){const part=document.createElement('div');part.className='cross-detail-section';const label=document.createElement('div');label.textContent='備註';const note=document.createElement('div');note.className='cross-detail-note';note.textContent=val('north_note');part.append(label,note);card.append(part)}cell.append(card);detail.append(cell);e('pendingRows').append(detail)}}e('pendingStatus').textContent='共 '+rows.length+' 筆｜雲端已同步';}
-async function load(){if(!canUseOvertime()||busy)return;const viewOnly=crossCaseRole==='viewer';e('overtimeView').classList.toggle('cross-summary-only',viewOnly);if(viewOnly){editing=null;e('crossForm').classList.add('hidden')}e('crossNew').classList.toggle('hidden',!north());const {data,error}=await sb.from('sbd_cross_cases').select(editAllowed()?'*':'id,case_name,install_date,sink_status,truck_date,signed_back,quoted').order('install_date',{ascending:true,nullsFirst:false});if(error){e('pendingStatus').textContent='雲端讀取失敗：'+error.message;return}rows=data||[];render()}
+async function load(){if(!canUseOvertime()||busy)return;const viewOnly=crossCaseRole==='viewer';e('overtimeView').classList.toggle('cross-summary-only',viewOnly);if(viewOnly){editing=null;e('crossForm').classList.add('hidden')}e('crossNew').classList.toggle('hidden',!north());const {data,error}=await sb.from('sbd_cross_cases').select(editAllowed()?'*':'id,case_name,install_date,sink_status,truck_date,signed_back,quoted').order('order_no',{ascending:false,nullsFirst:false}).order('install_date',{ascending:true,nullsFirst:false}).order('id',{ascending:true});if(error){e('pendingStatus').textContent='雲端讀取失敗：'+error.message;return}rows=data||[];render()}
 function parseDate(raw){let v=raw.trim();if(!v)return '';if(/^\d{4}$/.test(v))v=String(new Date().getFullYear())+v;else if(/^\d{4}-\d{2}-\d{2}$/.test(v))v=v.replace(/-/g,'');if(!/^\d{8}$/.test(v))return null;const iso=v.slice(0,4)+'-'+v.slice(4,6)+'-'+v.slice(6);const d=new Date(iso+'T00:00:00Z');return !Number.isNaN(d.getTime())&&d.toISOString().slice(0,10)===iso?iso:null}
 function normalizeDate(el){const v=parseDate(el.value);el.setCustomValidity(v===null?'請輸入有效日期，例如 1220 或 20261220':'');if(v!==null)el.value=v.replace(/-/g,'');return v}
 function warn(){const a=parseDate(e('crossInstall').value),b=parseDate(e('crossTruck').value);e('crossWarning').textContent=a&&b&&b>=a?(b>a?'跟車日晚於安裝日':'跟車日與安裝日相同，請確認時間'):''}
