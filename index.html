@@ -1418,15 +1418,20 @@ function quoteProcessingCm(raw){
   return Number(rounded);
 }
 const quoteSizeStates=new WeakMap();
+// 加工尺寸含中文時完全保留人工填寫，不進行算式驗證或自動加總。
+function quoteSizeHasChinese(value){return /\p{Script=Han}/u.test(String(value))}
 function bindQuoteProcessingSize(tr){
   const size=tr.querySelector(".qsize"),cm=tr.querySelector(".qcm");
   const error=document.createElement("div");
   error.hidden=true;error.setAttribute("role","alert");
   error.style.cssText="color:#b42318;font-size:12px;line-height:1.35;text-align:left;white-space:normal;max-width:240px;margin-top:4px";
   size.insertAdjacentElement("afterend",error);
-  size.title="加工尺寸可輸入數字或算式；按 Enter 或離開欄位後自動計算";
+  size.title="純數字或算式：按 Enter 或離開欄位自動計算；含中文：總公分數由您手動填寫";
   const state={accepted:size.value.trim(),cm,error};
   quoteSizeStates.set(size,state);
+  size.addEventListener("input",()=>{
+    if(quoteSizeHasChinese(size.value)||!size.value.trim()){commitQuoteProcessingSize(size);calcQuote()}
+  });
   size.addEventListener("keydown",e=>{
     if(e.key!=="Enter"||e.isComposing)return;
     e.preventDefault();e.stopPropagation();
@@ -1440,8 +1445,8 @@ function commitQuoteProcessingSize(size){
   if(!state)return true;
   const value=size.value.trim();
   const clearError=()=>{size.setCustomValidity("");size.removeAttribute("aria-invalid");state.error.textContent="";state.error.hidden=true};
-  // 載入已儲存的報價單時，不重算歷史數量；空白尺寸也維持手動輸入功能。
-  if(value===state.accepted||!value){
+  // 載入已儲存的報價單時不重算歷史數量；空白或含中文都保留手動輸入功能。
+  if(value===state.accepted||!value||quoteSizeHasChinese(value)){
     state.accepted=value;clearError();return true;
   }
   try{
