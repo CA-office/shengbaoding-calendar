@@ -728,7 +728,7 @@ body.cross-only #sbdSyncDrawer, body:not(.admin-account) #sbdSyncDrawer { displa
       <label>安裝地址<div style="display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:8px"><input id="qAddress" placeholder="請輸入安裝地址"><input id="qFileAddress" placeholder="檔名地址" title="只用於 PDF / Excel 下載檔名，不顯示在報價單"></div><div style="font-size:12px;color:var(--muted);margin-top:4px;text-align:right">右側只用於下載檔名</div></label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><label>安裝時段<select id="qInstallPeriod" style="width:100%;padding:10px;border:1px solid #bdc8d2;border-radius:8px;margin-top:4px;background:#fff"><option value="">請選擇</option><option value="早上安裝">早上安裝</option><option value="下午安裝">下午安裝</option></select></label><label>訂單編號<input id="qOrderNo" type="text" placeholder="請輸入訂單編號"></label></div>
       <label>色號<input id="qColorNo" placeholder="請輸入色號"></label>
-      <label>品名<input id="qProductName" placeholder="請輸入品名"></label>
+      <label>品名<input id="qProductName" list="qProductNameOptions" autocomplete="off" placeholder="選擇或直接輸入品名"><datalist id="qProductNameOptions"><option value="崴麗石"></option><option value="樂天"></option><option value="韓星石"></option><option value="LG"></option></datalist></label>
       <label>前緣（cm）<input id="qFrontEdge" type="text" placeholder="可輸入數字、英文、符號"></label>
       <label>背牆（cm）<input id="qBackWall" type="text" placeholder="可輸入數字、英文、符號"></label>
       <input id="qTaxRate" type="hidden" value="5">
@@ -1335,6 +1335,7 @@ function tcSaveNameOption(){const v=$("tcNameOptionInput").value.trim();if(!v)re
 
 function renderQCustomerDatalist(){const d=$("qCustomerOptionsList");if(!d)return;d.innerHTML=quoteCustomerOptions.filter(x=>x.active!==false).sort((a,b)=>String(a.name).localeCompare(String(b.name),"zh-Hant")).map(x=>`<option value="${esc(x.name)}"></option>`).join("")}
 async function loadQuoteOptions(){if(!["admin","editor"].includes(profile?.role))return;
+  renderQProductNameOptions();
   const [nr,cr]=await Promise.all([
     sb.from("sbd_quote_name_options").select("id,name,active,sort_order").eq("active",true).order("sort_order",{ascending:true}),
     sb.from("sbd_customers").select("id,name,active").eq("active",true).order("name",{ascending:true})
@@ -1373,6 +1374,25 @@ function qDateStorage(v){
 }
 function qNormalizeDateField(el){if(!el)return;const iso=qDateStorage(el.value);if(iso)el.value=qDateDisplay(iso)}
 function makeQuoteNo(){const d=new Date(),ds=`${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}`,ts=`${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;return `Q${ds}-${ts}`}
+// 品名記憶：固定常用選項 + 本帳號已儲存的報價品名，不更改其他選項表。
+function qProductNameMemoryKey(){return currentUser?.id?"sbd_quote_product_names_v1_"+currentUser.id:""}
+function qProductNameUnique(values){
+ const seen=new Set(),out=[];
+ for(const value of values){
+  const name=String(value??"").trim(),key=name.toLocaleLowerCase();
+  if(name&&!seen.has(key)){seen.add(key);out.push(name)}
+ }
+ return out;
+}
+function renderQProductNameOptions(remembered=[]){
+ const list=$("qProductNameOptions");if(!list)return;
+ const base=["崴麗石","樂天","韓星石","LG"],key=qProductNameMemoryKey();
+ let saved=[];
+ if(key){try{const value=JSON.parse(localStorage.getItem(key)||"[]");if(Array.isArray(value))saved=value.filter(x=>typeof x==="string")}catch(e){}}
+ const names=qProductNameUnique([...base,...saved,...remembered]);
+ if(key&&remembered.length){try{localStorage.setItem(key,JSON.stringify(names.filter(x=>!base.includes(x))))}catch(e){}}
+ list.replaceChildren(...names.map(name=>new Option(name,name)));
+}
 function qMetaFromNote(note){try{const o=JSON.parse(String(note||""));return o&&typeof o==="object"?o:{}}catch(e){return {}}}
 function qMeta(){return {case_name:$("qCaseName").value.trim(),install_date:qDateStorage($("qInstallDate").value),contact_phone:$("qContactPhone")?.value.trim()||"",install_period:$("qInstallPeriod")?.value||"",order_no:$("qOrderNo")?.value.trim()||"",color_no:$("qColorNo").value.trim(),product_name:$("qProductName").value.trim(),front_edge:$("qFrontEdge").value.trim(),back_wall:$("qBackWall").value.trim(),file_address:$("qFileAddress")?.value.trim()||""}}
 function showFeature(name){
@@ -1629,6 +1649,7 @@ async function saveQuote(){
   if(r?.error)throw new Error(r.error.message||"雲端儲存失敗");
   if(!r)throw new Error("雲端未回傳儲存結果");
   show("報價單 "+no+" 已儲存");
+  renderQProductNameOptions([meta.product_name]);
   resetQuoteForm();
   try{await loadQuotes()}catch(e){console.error("報價單清單重新整理失敗",e)}
   if(typeof tcRefreshQuotesFromSupabase==="function"){
@@ -1649,7 +1670,7 @@ async function saveQuote(){
  }
 }
 document.getElementById("quoteCustomerFilter")?.addEventListener("change",renderQuoteList);
-async function loadQuotes(){if(!["admin","editor"].includes(profile.role))return;const {data,error}=await sb.from("sbd_quotes").select("*").order("quote_no",{ascending:false}).order("created_at",{ascending:false});if(error){$("quoteEmpty").textContent="讀取報價單失敗："+error.message;$("quoteEmpty").classList.remove("hidden");return}quoteRows=data||[];quoteRows.sort((a,b)=>String(b.quote_no||"").localeCompare(String(a.quote_no||""),undefined,{numeric:true,sensitivity:"base"}));renderQuoteList();window.sbdQuoteRowsForTc=quoteRows.map(q=>{const m=qMetaFromNote(q.note);return {id:q.id,quote_no:q.quote_no,customer_name:q.customer_name,case_name:m.case_name||q.contact_name||"",order_no:m.order_no||"",subtotal:q.subtotal};});window.dispatchEvent(new Event("sbd-quotes-loaded"))}
+async function loadQuotes(){if(!["admin","editor"].includes(profile.role))return;const {data,error}=await sb.from("sbd_quotes").select("*").order("quote_no",{ascending:false}).order("created_at",{ascending:false});if(error){$("quoteEmpty").textContent="讀取報價單失敗："+error.message;$("quoteEmpty").classList.remove("hidden");return}quoteRows=data||[];quoteRows.sort((a,b)=>String(b.quote_no||"").localeCompare(String(a.quote_no||""),undefined,{numeric:true,sensitivity:"base"}));renderQProductNameOptions(quoteRows.map(q=>qMetaFromNote(q.note).product_name).filter(Boolean));renderQuoteList();window.sbdQuoteRowsForTc=quoteRows.map(q=>{const m=qMetaFromNote(q.note);return {id:q.id,quote_no:q.quote_no,customer_name:q.customer_name,case_name:m.case_name||q.contact_name||"",order_no:m.order_no||"",subtotal:q.subtotal};});window.dispatchEvent(new Event("sbd-quotes-loaded"))}
 function renderQuoteList(){
  const body=$("quoteListBody"),sel=$("quoteCustomerFilter");
  const customerOf=q=>String(q.customer_name||"").trim();
